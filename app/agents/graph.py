@@ -1,203 +1,13 @@
-# =============================================================================
-# graph.py — The LangGraph Workflow Orchestration
-# =============================================================================
-#
-# WHAT IS THIS FILE?
-# ------------------
-# This is the "nervous system" of the entire project. It takes all four
-# components (state, orchestrator, engineer, auditor) and wires them into
-# a directed graph with conditional routing logic.
-#
-# This file answers the question: "Who calls who, when, and under what
-# conditions?" — a question that a simple Python script cannot express
-# cleanly when loops are involved.
-#
-# WHY LANGGRAPH INSTEAD OF JUST CALLING FUNCTIONS IN ORDER?
-# ----------------------------------------------------------
-# Option A — Simple script (what most people would write):
-#
-#   def run_pipeline(state):
-#       state = orchestrator_node(state)
-#       state = engineer_node(state)
-#       state = auditor_node(state)
-#       if not state["approved"]:
-#           state = engineer_node(state)   # retrain
-#           state = auditor_node(state)    # re-audit
-#       return state
-#
-# Problems with Option A:
-#   1. The retry logic is hardcoded — you can't change MAX_RETRIES without
-#      rewriting the loop structure
-#   2. No visibility — you can't visualize the flow as a graph
-#   3. No checkpointing — if engineer crashes on loop 2, you lose loop 1's results
-#   4. Hard to extend — adding a new agent means rewriting the loop
-#
-# Option B — LangGraph:
-#
-#   workflow.add_node("engineer", engineer_node)
-#   workflow.add_conditional_edges("auditor", route_fn, {"engineer": "engineer", "end": END})
-#
-# Benefits of Option B:
-#   1. The routing logic is SEPARATE from the node logic — clean separation
-#   2. The graph is VISUALIZABLE — you can print/draw it for your report
-#   3. The graph is EXTENSIBLE — add a new agent = add_node() + add_edge()
-#   4. The state flows automatically between nodes — no manual passing
-#
-# LANGGRAPH CONCEPTS YOU NEED TO UNDERSTAND
-# ------------------------------------------
-#
-# NODE:
-#   A Python function that takes AgentState → returns AgentState.
-#   Each of your agents (orchestrator, engineer, auditor) is a node.
-#   LangGraph calls them in the order defined by edges.
-#
-# EDGE:
-#   A directed connection between two nodes: "after A, always go to B"
-#   Example: workflow.add_edge("orchestrator", "engineer")
-#   This means: after orchestrator_node() finishes, ALWAYS call engineer_node()
-#
-# CONDITIONAL EDGE:
-#   "After node A, call a router function to decide where to go next"
-#   The router function reads the state and returns a string (node name or "end")
-#   Example: after auditor, either go back to "engineer" or go to END
-#
-# ENTRY POINT:
-#   Which node runs FIRST when graph.invoke() is called
-#   We set this to "orchestrator" — it always runs first
-#
-# END:
-#   A special LangGraph sentinel that means "stop the graph here"
-#   When the router returns "end", LangGraph stops and returns final state
-#
-# STATE FLOW:
-#   LangGraph passes the full AgentState dict to each node.
-#   Each node returns a (possibly partial) dict that LangGraph MERGES
-#   into the current state. This is why we use **state spread in nodes.
-#
-# HOW THE COMPLETE FLOW LOOKS:
-# ─────────────────────────────────────────────────────────────────────
-#
-#   graph.invoke(initial_state)
-#          │
-#          ▼
-#   [orchestrator_node]  ← reads: columns, dtypes, task_description
-#          │               writes: target_column, metric, time_limit, task_type
-#          │ (add_edge: always)
-#          ▼
-#   [engineer_node]      ← reads: target_column, metric, time_limit, excluded_columns
-#          │               writes: leaderboard, feature_importance, best_model_score
-#          │ (add_edge: always)
-#          ▼
-#   [auditor_node]       ← reads: feature_importance, best_model_score, columns
-#          │               writes: approved, critique, excluded_columns, retry_count
-#          │ (add_conditional_edges: calls route_after_audit())
-#          ▼
-#   route_after_audit()  ← reads: approved, retry_count, excluded_columns
-#          │
-#    ┌─────┴──────────────────────┐
-#    │                            │
-#    ▼ "engineer"                 ▼ "end"
-#   [engineer_node]            [END]
-#    (retrain without           (return final_state
-#     leaked columns)            to dashboard.py)
-#          │
-#          ▼
-#   [auditor_node]
-#          │
-#    ┌─────┴──────┐
-#    ▼            ▼
-#  "engineer"   "end"    ← MAX_RETRIES cap stops infinite loops
-#
-# =============================================================================
-
 from langgraph.graph import StateGraph, END
-
 from app.agents.state import AgentState
 from app.agents.orchestrator import orchestrator_node
 from app.agents.engineer import engineer_node
 from app.agents.auditor import auditor_node
 
-
-# =============================================================================
-# CONSTANTS
-# =============================================================================
-
-# Maximum number of times the Engineer can retrain after Auditor rejection.
-#
-# WHY 2 AND NOT MORE?
-# -------------------
-# Each retrain loop on your i5-7200U + 8GB RAM costs:
-#   - ~60 seconds of FLAML training (your time_limit setting)
-#   - ~1.5GB RAM peak during training
-#   - ~30-60 seconds of LLM reasoning (Orchestrator + Auditor calls)
-#
-# Total cost per loop: ~2-3 minutes + RAM pressure
-#
-# With MAX_RETRIES=2:
-#   - Loop 0 (first train): always runs
-#   - Loop 1 (first retry): runs if Auditor rejects
-#   - Loop 2 (second retry): runs if Auditor rejects again
-#   - Loop 3: BLOCKED by the cap → pipeline ends even if not approved
-#
-# This means worst case = 3 training runs = ~6-9 minutes total.
-# That's acceptable for a demo. MAX_RETRIES=3 would be ~8-12 minutes
-# and risks OOM on extended RAM usage.
-#
-# In practice, most real datasets need 0-1 retries.
-# The cap is a safety net for adversarial/buggy inputs.
-
 MAX_RETRIES = 2
 
-
-# =============================================================================
-# ROUTER FUNCTION — The brain of the conditional edge
-# =============================================================================
-
 def route_after_audit(state: AgentState) -> str:
-    """
-    Decides what happens after the Auditor runs.
 
-    This function is called by LangGraph after every auditor_node() call.
-    It reads the current state and returns a string:
-        "engineer" → loop back, retrain without leaked columns
-        "end"      → stop the pipeline, return final state to dashboard
-
-    THE FOUR STOPPING CONDITIONS:
-    ─────────────────────────────
-
-    Condition 1 — APPROVED:
-        The Auditor found no leakage → model is clean → show results.
-        This is the happy path.
-
-    Condition 2 — MAX_RETRIES REACHED:
-        We've retrained MAX_RETRIES times and still have leakage (rare).
-        We stop anyway and show whatever results we have.
-        WHY NOT LOOP FOREVER?
-        On 8GB RAM, infinite training loops will eventually OOM.
-        A graceful stop with partial results is better than a crash.
-        In the dashboard, we show a note: "Model flagged but max retries reached."
-
-    Condition 3 — NOTHING TO EXCLUDE:
-        Auditor said approved=False but excluded_columns is still empty.
-        This means the LLM detected conceptual leakage but couldn't name
-        a specific column to remove. Retraining without any change would
-        produce identical results → infinite loop.
-        We stop and show results with the Auditor's critique as a warning.
-
-    Condition 4 — LOOP BACK:
-        Auditor found real leaked columns AND we have retries left.
-        excluded_columns now contains the bad columns.
-        Engineer will drop them and retrain from scratch.
-
-    WHY IS THIS A SEPARATE FUNCTION AND NOT LOGIC INSIDE auditor_node?
-    -------------------------------------------------------------------
-    Clean separation of concerns:
-    - auditor_node() is responsible for DETECTING leakage (analysis)
-    - route_after_audit() is responsible for DECIDING next step (routing)
-    Mixing them would make auditor_node() aware of the graph structure,
-    which breaks the principle that each agent should be independently
-    testable and reusable.
-    """
 
     approved = state.get("approved", True)
     retry_count = state.get("retry_count", 0)
@@ -228,11 +38,6 @@ def route_after_audit(state: AgentState) -> str:
     print(f"[Router] Retry {retry_count} of {MAX_RETRIES} max.")
     return "engineer"
 
-
-# =============================================================================
-# GRAPH CONSTRUCTION
-# =============================================================================
-
 def build_graph() -> StateGraph:
     """
     Constructs and compiles the LangGraph workflow.
@@ -257,18 +62,7 @@ def build_graph() -> StateGraph:
     If compile() raises an error, it means the graph is misconfigured —
     usually a typo in a node name or missing entry point.
     """
-
-    # ── Step 1: Create the graph with our state schema ─────────────────────────
-    # Passing AgentState to StateGraph tells LangGraph what keys to expect.
-    # This enables type checking and better error messages.
     workflow = StateGraph(AgentState)
-
-    # ── Step 2: Register nodes ─────────────────────────────────────────────────
-    # Each add_node() call registers a Python function as a named node.
-    # The string name is what edges/routers reference.
-    #
-    # Convention: use lowercase snake_case names that match the agent's role.
-    # These names appear in logs and the graph visualization.
 
     workflow.add_node("orchestrator", orchestrator_node)
     # orchestrator_node: reads schema → LLM plans → writes target/metric/time
@@ -279,37 +73,11 @@ def build_graph() -> StateGraph:
     workflow.add_node("auditor", auditor_node)
     # auditor_node: reads importance → LLM audits → writes approved/critique
 
-    # ── Step 3: Set the entry point ────────────────────────────────────────────
-    # The entry point is the FIRST node called when graph.invoke() is executed.
-    # Always the Orchestrator — it needs to plan before anything can train.
     workflow.set_entry_point("orchestrator")
 
-    # ── Step 4: Add unconditional edges ────────────────────────────────────────
-    # These edges mean "after node A finishes, ALWAYS go to node B"
-    # No conditions, no branching — straight connections.
-
     workflow.add_edge("orchestrator", "engineer")
-    # After planning → always train. The plan is only made once.
-    # Even on retrain loops, the Orchestrator is NOT called again —
-    # only the Engineer and Auditor loop. This is intentional:
-    # the target/metric don't change between retries, only the exclusions.
 
     workflow.add_edge("engineer", "auditor")
-    # After every training run (first AND retrain) → always audit.
-    # The Auditor must check every new model, not just the first one.
-
-    # ── Step 5: Add the conditional edge ──────────────────────────────────────
-    # This is the heart of the agentic behavior — the loop.
-    #
-    # add_conditional_edges() takes:
-    #   source_node : the node AFTER which routing happens ("auditor")
-    #   router_fn   : function that reads state → returns string key
-    #   routing_map : {string_key: destination_node_name}
-    #
-    # After auditor_node() runs, LangGraph calls route_after_audit(state).
-    # That function returns "engineer" or "end".
-    # LangGraph looks up that string in the routing_map and goes there.
-
     workflow.add_conditional_edges(
         "auditor",           # FROM: this node
         route_after_audit,   # CALL: this router function
@@ -318,8 +86,6 @@ def build_graph() -> StateGraph:
             "end": END,               # IF router returns "end" → stop the graph
         }
     )
-
-    # ── Step 6: Compile and return ─────────────────────────────────────────────
     compiled = workflow.compile()
 
     print("[Graph] Workflow compiled successfully.")
@@ -327,11 +93,6 @@ def build_graph() -> StateGraph:
     print(f"[Graph] MAX_RETRIES: {MAX_RETRIES}")
 
     return compiled
-
-
-# =============================================================================
-# VISUALIZATION HELPER
-# =============================================================================
 
 def print_graph_structure():
     """
